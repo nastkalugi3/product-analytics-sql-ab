@@ -1,5 +1,7 @@
 # Product analytics: SQL on Olist + a full A/B test on Criteo
 
+![Late delivery, lower rating](docs/cover.png)
+
 [Русская версия](README.ru.md)
 
 Author: Anastasia Kalugina
