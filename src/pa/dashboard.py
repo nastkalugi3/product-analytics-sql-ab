@@ -26,6 +26,14 @@ from pa.db import connect, run_sql
 
 WEB_DIR = Path(__file__).parent / "web"
 
+# Link preview (LinkedIn, messengers): the picture address must be absolute.
+SITE_URL = "https://nastkalugi3.github.io/product-analytics-sql-ab/reports"
+SHARE_PNG = "olist_dashboard_share.png"
+SHARE_TEXT = (
+    "Interactive dashboard on 99k marketplace orders: sales, late deliveries "
+    "and reviews, month by month. By Anastasia Kalugina."
+)
+
 # Sports x Factor palette. Orange always means "late or worse than average", blue
 # means "better", plum is sales, grey is context. Orange and blue stay apart for
 # colour-blind readers; signs, arrows and labels repeat the meaning anyway.
@@ -680,6 +688,14 @@ def build_html(blocks: dict[str, pd.DataFrame], generated: date | None = None) -
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Olist: Sales &amp; Operations dashboard</title>
+<meta property="og:type" content="website">
+<meta property="og:title" content="Olist: Sales &amp; Operations dashboard">
+<meta property="og:description" content="{SHARE_TEXT}">
+<meta property="og:url" content="{SITE_URL}/dashboard/olist_dashboard.html">
+<meta property="og:image" content="{SITE_URL}/figures/{SHARE_PNG}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="627">
+<meta name="twitter:card" content="summary_large_image">
 <style>{_css()}</style></head>
 <body><main class="board">
 <header class="head">
@@ -763,7 +779,7 @@ categories or sellers counts once in each.<br>
 
 
 def screenshot(html_path: Path, png_path: Path, width: int = 1440) -> None:
-    """Save a picture of the built page (for the README).
+    """Save a picture of the built page (README) and a link-preview picture.
 
     Uses Playwright, which is optional: `pip install playwright` and
     `playwright install chromium`. The picture is the page itself, so it cannot
@@ -778,6 +794,13 @@ def screenshot(html_path: Path, png_path: Path, width: int = 1440) -> None:
         page.goto(html_path.resolve().as_uri())
         page.evaluate("document.fonts.ready")
         page.screenshot(path=png_path, full_page=True)
+        # 1200 x 627 is the link-preview size: header and two main plates only
+        page.set_viewport_size({"width": 1200, "height": 627})
+        page.add_style_tag(
+            content=".board > :not(.head, .sales, .late) { display: none !important }"
+            ".board { padding-top: 54px !important }"
+        )
+        page.screenshot(path=png_path.with_name(SHARE_PNG))
         browser.close()
 
 

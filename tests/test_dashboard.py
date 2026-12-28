@@ -7,6 +7,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
+from pa import config
 from pa import dashboard as d
 from pa.db import connect
 
@@ -157,6 +158,13 @@ def test_author_is_named_in_the_header(dense_con):
     page = d.build_html(d.load_blocks(dense_con), generated=BUILT)
     header = page.split('<header class="head">')[1].split("</header>")[0]
     assert "by Anastasia Kalugina" in header
+
+
+def test_link_preview_picture_exists(dense_con):
+    page = d.build_html(d.load_blocks(dense_con), generated=BUILT)
+    url = re.search(r'og:image" content="([^"]+)"', page)[1]
+    assert url.startswith(d.SITE_URL)
+    assert (config.ROOT / "reports" / url.removeprefix(d.SITE_URL + "/")).exists()
 
 
 def test_page_is_self_contained(dense_con):
