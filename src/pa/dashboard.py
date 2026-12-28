@@ -1,19 +1,21 @@
-"""Sales & Operations dashboard for Olist: SQL blocks -> one HTML file + PNG preview.
+"""Sales & Operations dashboard for Olist: SQL blocks -> one self-contained page.
 
 Run: python -m pa.dashboard
 Every number comes from the queries in sql/dashboard/. This module formats them,
-computes deltas between the KPI periods, writes the headlines from the data at
-build time (nothing is typed in by hand) and draws the page.
+compares each month with the month before and the same month a year ago, writes the
+headlines from the data at build time (nothing is typed in by hand) and fills the
+page. The look lives in web/dashboard.css, the month charts in web/dashboard.js.
 
 The requirements for the page are in docs/dashboard_spec.md (a simulated brief),
 the design reasons are in docs/dashboard_design.md.
 """
 
 import argparse
+import base64
 import html
+import json
 import sys
-import textwrap
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -22,32 +24,42 @@ import pandas as pd
 from pa import config
 from pa.db import connect, run_sql
 
-# One accent for what matters, greys for context, one warm colour for "bad".
-# Accent (deep teal) and vermillion differ in hue (their text lightness is nearly
-# equal), so arrows and signs repeat the meaning for colour-blind readers.
-ACCENT = "#0F766E"
-WARM = "#D55E00"  # fills and bars
-WARM_TEXT = "#B34700"  # text on the light page: contrast 5.3:1 (WARM is 3.7:1)
-TEXT = "#1F2328"
-MUTED = "#6B7280"
-GRID = "#ECEEF0"
-BAR_GREY = "#C5CAD1"
-BAR_LIGHT = "#E6E9ED"
-ACCENT_TINT = "#DCEEEB"
-WARM_TINT = "#FBE7D9"
-PAGE_BG = "#FAFAF8"
-FONT_URL = (
-    "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"
-)
-FONT_STACK = (
-    "Inter, 'IBM Plex Sans', -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
-)
-TONE_COLOR = {"good": ACCENT, "bad": WARM_TEXT, "neutral": MUTED}
+WEB_DIR = Path(__file__).parent / "web"
+
+# Sports x Factor palette. Orange always means "late or worse than average", blue
+# means "better", plum is sales, grey is context. Orange and blue stay apart for
+# colour-blind readers; signs, arrows and labels repeat the meaning anyway.
+COLORS = {
+    "page": "#F1F1EF",
+    "ink": "#2B2B2D",
+    "muted": "#5E585B",
+    "line": "#E2E0DC",
+    "line_grey": "#9A9396",
+    "grey": "#CFCBC8",
+    "late": "#EA6A3D",
+    "on_late": "#1F1F21",  # text on orange: white would be only 3.2:1
+    "late_text": "#B8431A",  # orange text on a light surface
+    "late_tint": "#F9D9CA",
+    "late_wash": "#FBEDE6",
+    "late_on_plum": "#F3A07F",
+    "good": "#83A0C8",
+    "good_text": "#3D5C92",
+    "good_tint": "#DFE7F2",
+    "good_on_plum": "#B9CCE8",
+    "progress": "#4A78BE",
+    "plum": "#45343A",
+    "plum_light": "#7A666D",
+    "on_plum": "#CFC5C6",
+    "amber": "#F29C2B",
+    "neutral_tile": "#E9E7E4",
+}
 
 # A cell is tinted only when it differs from the all-orders average by more than
 # these margins (simulated thresholds, see docs/dashboard_spec.md).
 LATE_MARGIN = 0.01  # 1 percentage point
 REVIEW_MARGIN = 0.10  # 0.1 score points
+HIGH_LATE_MONTH = 0.10  # months above this late share are orange in the chart
+FEW_ORDERS = 200  # states below this get a dashed outline: their share is noisy
 
 BLOCKS = {
     "kpi": "dashboard/01_kpi_cards",
@@ -57,7 +69,16 @@ BLOCKS = {
     "state": "dashboard/05_state_table",
     "seller": "dashboard/06_seller_table",
     "monthly": "dashboard/07_monthly_series",
+    "review": "dashboard/08_late_vs_ontime",
     "meta": "dashboard/00_meta",
+}
+
+METRIC_NAMES = {
+    "gmv": "GMV",
+    "orders": "Orders",
+    "aov": "Average order value",
+    "late_share": "Late deliveries",
+    "avg_review": "Average review (1–5)",
 }
 
 STATE_NAMES = {
@@ -90,73 +111,25 @@ STATE_NAMES = {
     "TO": "Tocantins",
 }
 
-CSS = f"""
-* {{ box-sizing: border-box; }}
-body {{ margin: 0; background: {PAGE_BG}; color: {TEXT}; font-size: 14px;
-  font-family: {FONT_STACK}; line-height: 1.5;
-  font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }}
-.page {{ max-width: 1200px; margin: 0 auto; padding: 48px 24px 48px; }}
-.kicker {{ font-size: 12px; letter-spacing: .08em; text-transform: uppercase;
-  color: {ACCENT}; font-weight: 600; margin: 0 0 8px; }}
-h1 {{ font-size: 30px; line-height: 1.25; font-weight: 600; margin: 0 0 16px;
-  max-width: 960px; }}
-.sowhat {{ font-size: 16px; color: {TEXT}; margin: 0 0 8px; max-width: 880px; }}
-.note {{ font-size: 12px; color: {MUTED}; margin: 0; max-width: 880px; }}
-h2 {{ font-size: 18px; line-height: 1.35; font-weight: 600; margin: 0 0 8px;
-  max-width: 880px; }}
-section {{ margin-top: 56px; }}
-.cards {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 32px;
-  margin-top: 40px; }}
-.card .label {{ font-size: 12px; color: {MUTED}; }}
-.card .value {{ font-size: 32px; font-weight: 600; line-height: 1.2;
-  margin: 4px 0 8px; }}
-.card .delta {{ font-size: 12px; line-height: 20px; white-space: nowrap; }}
-.card .spark {{ display: block; margin-top: 8px; }}
-.card .spark-cap {{ font-size: 11px; color: {MUTED}; }}
-.good {{ color: {ACCENT}; font-weight: 600; }}
-.bad {{ color: {WARM_TEXT}; font-weight: 600; }}
-.neutral {{ color: {MUTED}; }}
-.two {{ display: grid; grid-template-columns: 1fr 1fr; gap: 48px; }}
-table {{ border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }}
-th {{ text-align: right; padding: 8px; color: {MUTED}; font-weight: 500;
-  font-size: 12px; border-bottom: 1px solid {BAR_GREY}; }}
-td {{ text-align: right; padding: 4px 8px; height: 32px;
-  border-bottom: 1px solid {GRID}; }}
-th:nth-child(2), td:nth-child(2) {{ text-align: left; }}
-td:first-child, th:first-child {{ color: {MUTED}; width: 24px; }}
-.gmv {{ display: flex; align-items: center; gap: 12px; min-width: 150px; }}
-.gmv .track {{ flex: 1; min-width: 40px; }}
-.gmv .bar {{ height: 8px; background: #D3D8DE; border-radius: 4px; }}
-.gmv .num {{ min-width: 64px; text-align: right; }}
-.narrow {{ max-width: 900px; }}
-td.cell-good {{ background: {ACCENT_TINT}; }}
-td.cell-bad {{ background: {WARM_TINT}; }}
-.tbl-title {{ font-size: 13px; font-weight: 600; margin: 24px 0 0; }}
-.footer {{ margin-top: 64px; padding-top: 16px; border-top: 1px solid {BAR_GREY};
-  font-size: 12px; color: {MUTED}; line-height: 1.7; max-width: 960px; }}
-@media (max-width: 960px) {{
-  .cards {{ grid-template-columns: repeat(2, 1fr); gap: 24px; }}
-  .two {{ grid-template-columns: 1fr; gap: 24px; }}
-  h1 {{ font-size: 24px; }}
-}}
-"""
+# Brazil as equal tiles (column, row), roughly where each state is on the map.
+TILES = {
+    "RR": (1, 0), "AP": (3, 0),
+    "AM": (1, 1), "PA": (2, 1), "MA": (3, 1), "CE": (4, 1), "RN": (5, 1),
+    "AC": (0, 2), "RO": (1, 2), "MT": (2, 2), "TO": (3, 2), "PI": (4, 2), "PB": (5, 2),
+    "MS": (2, 3), "GO": (3, 3), "BA": (4, 3), "PE": (5, 3),
+    "DF": (3, 4), "MG": (4, 4), "AL": (5, 4),
+    "SP": (3, 5), "RJ": (4, 5), "SE": (5, 5),
+    "PR": (3, 6), "ES": (4, 6),
+    "RS": (2, 7), "SC": (3, 7),
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
 class Delta:
-    """One comparison under a KPI card."""
+    """One comparison with another month."""
 
     text: str  # for example "▲ +2.1% vs Jun 2018"
     tone: str  # good | bad | neutral
-
-
-@dataclass(frozen=True)
-class Card:
-    label: str
-    value: str
-    deltas: list[Delta]
-    north_star: bool = False
-    spark: list[float] = field(default_factory=list)  # last 12 months, oldest first
 
 
 # ---------------------------------------------------------------- formatting
@@ -197,10 +170,6 @@ def humanize_category(name: str) -> str:
 
 def state_label(code: str) -> str:
     return f"{STATE_NAMES.get(code, code)} ({code})"
-
-
-def seller_label(seller_id: str, state: str | None) -> str:
-    return f"Seller {seller_id[:8]} ({state or '?'})"
 
 
 def month_label(ts) -> str:
@@ -251,64 +220,6 @@ def absolute_delta(
     )
 
 
-def spark_values(monthly: pd.DataFrame | None, cur_month, col: str) -> list[float]:
-    """The 12 monthly values that end with the card month (oldest first)."""
-    if monthly is None:
-        return []
-    m = monthly[monthly.month_start <= pd.Timestamp(cur_month)].tail(12)
-    return [float(v) for v in m[col]]
-
-
-def make_cards(kpi: pd.DataFrame, monthly: pd.DataFrame | None = None) -> list[Card]:
-    """Five KPI cards from the D1 result (rows: current, previous, year ago)."""
-    rows = kpi.set_index("period")
-    cur = rows.loc["current"]
-    if pd.isna(cur.month_start):
-        raise ValueError("no complete month in the analysis window (see sql D1)")
-    prev = rows.loc["previous_month"]
-    year = rows.loc["same_month_last_year"]
-    pl, yl = month_short(prev.month_start), month_short(year.month_start)
-
-    def rel(col):
-        return [
-            relative_delta(cur[col], prev[col], pl),
-            relative_delta(cur[col], year[col], yl),
-        ]
-
-    def absol(col, unit, scale, higher_is_better, digits):
-        return [
-            absolute_delta(cur[col], r[col], lab, unit, scale, higher_is_better, digits)
-            for r, lab in ((prev, pl), (year, yl))
-        ]
-
-    def sp(col):
-        return spark_values(monthly, cur.month_start, col)
-
-    return [
-        Card(
-            "GMV (items + freight)",
-            fmt_brl(cur.gmv),
-            rel("gmv"),
-            north_star=True,
-            spark=sp("gmv"),
-        ),
-        Card("Orders", fmt_int(cur.orders), rel("orders"), spark=sp("orders")),
-        Card("Average order value", fmt_brl(cur.aov), rel("aov"), spark=sp("aov")),
-        Card(
-            "Late deliveries (share of delivered)",
-            fmt_pct(cur.late_share),
-            absol("late_share", "pp", 100, False, 1),
-            spark=sp("late_share"),
-        ),
-        Card(
-            "Average review score (1-5)",
-            fmt_score(cur.avg_review),
-            absol("avg_review", "pts", 1, True, 2),
-            spark=sp("avg_review"),
-        ),
-    ]
-
-
 def cell_tone(value, benchmark, higher_is_better: bool, margin: float) -> str:
     """'good' / 'bad' when the value beats / trails the benchmark by > margin."""
     if value is None or pd.isna(value) or pd.isna(benchmark):
@@ -337,6 +248,74 @@ def peak_week(trend: pd.DataFrame) -> dict:
     return {"start": start, "orders": int(row.orders), "name": name}
 
 
+# ------------------------------------------------------------- months for the JS
+
+
+def month_cards(monthly: pd.DataFrame, last_month, trend: pd.DataFrame) -> list[dict]:
+    """One dict per month up to `last_month`: values, texts and deltas, ready to show.
+
+    The page only switches between these dicts, so every comparison the reader can
+    reach is computed here and covered by tests.
+    """
+    m = monthly[monthly.month_start <= pd.Timestamp(last_month)]
+    by_month = {pd.Timestamp(r.month_start): r for r in m.itertuples()}
+    peak = peak_week(trend)
+
+    def metric(row, key, prev, year, pl, yl) -> dict:
+        cur, p, y = (getattr(r, key, None) for r in (row, prev, year))
+        if key == "late_share":
+            fmt = fmt_pct
+            deltas = [absolute_delta(cur, p, pl, "pp", 100, False, 1)]
+            deltas += [absolute_delta(cur, y, yl, "pp", 100, False, 1)]
+        elif key == "avg_review":
+            fmt = fmt_score
+            deltas = [absolute_delta(cur, p, pl, "pts", 1, True, 2)]
+            deltas += [absolute_delta(cur, y, yl, "pts", 1, True, 2)]
+        else:
+            fmt = fmt_int if key == "orders" else fmt_brl
+            deltas = [relative_delta(cur, p, pl), relative_delta(cur, y, yl)]
+        has_year = y is not None and pd.notna(y)
+        return {
+            "value": None if pd.isna(cur) else float(cur),
+            "text": fmt(cur),
+            "short": fmt(cur).removeprefix("BRL "),
+            "year_value": float(y) if has_year else None,
+            "year_text": fmt(y) if has_year else "",
+            "prev": asdict(deltas[0]),
+            "year": asdict(deltas[1]),
+        }
+
+    out = []
+    for start, row in by_month.items():
+        before = start - pd.DateOffset(months=1)
+        year = start - pd.DateOffset(years=1)
+        refs = (by_month.get(before), by_month.get(year))
+        labels = (month_short(before), month_short(year))
+        # the week can start in the month before, so use its middle (Thursday)
+        has_peak = (peak["start"] + timedelta(days=3)).strftime("%Y-%m") == (
+            start.strftime("%Y-%m")
+        )
+        out.append(
+            {
+                "label": month_label(start),
+                "tick": f"{start:%b}" + (f" ’{start:%y}" if start.month == 1 else ""),
+                "tag": peak["name"].removesuffix(" week") if has_peak else "",
+                "note": (
+                    f"{peak['name']} of {peak['start']:%d %b}: "
+                    f"{fmt_int(peak['orders'])} orders"
+                    if has_peak
+                    else ""
+                ),
+                "late_orders": fmt_int(row.late_orders),
+                "delivered_orders": fmt_int(row.delivered_orders),
+                **{k: metric(row, k, *refs, *labels) for k in METRIC_NAMES},
+            }
+        )
+    if not out:
+        raise ValueError("no complete month in the analysis window (see sql D1)")
+    return out
+
+
 # ------------------------------------------------------------------ headlines
 
 
@@ -344,10 +323,26 @@ def _risen(x: float, up: str, down: str) -> str:
     return up if x > 0 else down
 
 
+def _rank_words(rank: int) -> str:
+    words = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth"}
+    return words.get(rank, f"no. {rank}")
+
+
+def late_review_link(monthly: pd.DataFrame, last_month) -> tuple[float, int]:
+    """Pearson correlation of monthly late share and average review, and n months."""
+    m = monthly[monthly.month_start <= pd.Timestamp(last_month)]
+    m = m.dropna(subset=["late_share", "avg_review"])
+    if len(m) < 3:
+        return float("nan"), len(m)
+    return float(m.late_share.corr(m.avg_review)), len(m)
+
+
 def story(blocks: dict[str, pd.DataFrame]) -> dict[str, str]:
     """All headlines and annotations, written from the query results."""
     kpi = blocks["kpi"].set_index("period")
     cur, prev = kpi.loc["current"], kpi.loc["previous_month"]
+    if pd.isna(cur.month_start):
+        raise ValueError("no complete month in the analysis window (see sql D1)")
     year = kpi.loc["same_month_last_year"]
     monthly = blocks["monthly"]
     cm, pm = month_label(cur.month_start), month_short(prev.month_start)
@@ -399,45 +394,29 @@ def story(blocks: dict[str, pd.DataFrame]) -> dict[str, str]:
             f"{'below both' if below else 'compared with'} {ctx}."
         )
 
-    # funnel: delivered share and the biggest drop between two purchase steps
+    # late deliveries and reviews, month by month
+    corr, n = late_review_link(monthly, cur.month_start)
+    if corr < -0.5:
+        link_title = "In months with more late deliveries, reviews were lower"
+    else:
+        link_title = "Late deliveries and reviews, month by month"
+    link_note = f"Orange: months with more than {100 * HIGH_LATE_MONTH:.0f}% late."
+    if pd.notna(corr):
+        link_note += (
+            f" Correlation {corr:.2f} over {n} months; it shows a link, not a cause."
+        )
+
+    # orders that reach the customer, and the biggest drop between two steps
     f = blocks["funnel"]
     steps = f[f.kind == "step"].reset_index(drop=True)
     drops = steps.orders.shift(1) - steps.orders
     k = int(drops.iloc[1:].idxmax())
-    drop_n = int(drops.iloc[k])
-    drop_share = steps.orders.iloc[k] / steps.orders.iloc[k - 1]
-    funnel_title = (
-        f"{fmt_pct(steps.share_of_purchased.iloc[-1])} of purchased orders are "
-        f"delivered; the biggest drop is at “{steps.stage.iloc[k]}”: "
-        f"{fmt_int(drop_n)} orders ({fmt_pct(1 - drop_share)} of the previous step; "
-        "includes canceled, unavailable and still-open orders)"
+    reach = dot_counts(f)
+    funnel_title = f"{reach['delivered']} of 1,000 orders reach the customer"
+    funnel_note = (
+        f"Biggest drop between two steps: {fmt_int(drops.iloc[k])} orders at "
+        f"“{steps.stage.iloc[k]}”."
     )
-
-    # trend: growth from the first to the last four complete weeks, plus the peak
-    t = blocks["trend"]
-    t = t[t.is_complete_week == 1]
-    # Early 2017 is the data ramp-up, so compare the last 4 complete weeks with the
-    # same 4 weeks a year earlier (364 days back), not with the first weeks.
-    recent = t.tail(4)
-    year_ago = t[t.week_start.isin(recent.week_start - pd.Timedelta(days=364))]
-    pk = peak_week(blocks["trend"])
-    spike = (
-        f"with one spike: the {pk['name']} of {pk['start']:%d %b %Y} "
-        f"({fmt_int(pk['orders'])} orders)"
-    )
-    if len(year_ago) == 4:
-        before = fmt_int(round(year_ago.orders.mean(), -1))
-        trend_title = (
-            f"Weekly orders rose from about {before}"
-            f" ({year_ago.week_start.iloc[0]:%b %Y}) to about "
-            f"{fmt_int(round(recent.orders.mean(), -1))} "
-            f"({recent.week_start.iloc[0]:%b %Y}), {spike}"
-        )
-    else:
-        trend_title = (
-            f"Weekly orders average about {fmt_int(round(recent.orders.mean(), -1))} "
-            f"over the last 4 complete weeks, {spike}"
-        )
 
     # tables
     cat = blocks["category"]
@@ -447,32 +426,39 @@ def story(blocks: dict[str, pd.DataFrame]) -> dict[str, str]:
         f"GMV; {humanize_category(worst.category)} has the lowest review "
         f"({fmt_score(worst.avg_review)})"
     )
-    st = blocks["state"]
-    lo, hi, big = (
-        st.loc[st.late_share.idxmin()],
-        st.loc[st.late_share.idxmax()],
-        st.iloc[0],
-    )
-    state_title = (
-        f"Late share runs from {fmt_pct(lo.late_share)} in "
-        f"{STATE_NAMES.get(lo.state, lo.state)} to {fmt_pct(hi.late_share)} in "
-        f"{STATE_NAMES.get(hi.state, hi.state)}; the biggest state, "
-        f"{STATE_NAMES.get(big.state, big.state)}, is at {fmt_pct(big.late_share)}"
-    )
+    # the biggest market (by GMV) that is clearly worse than the average
+    st = blocks["state"].sort_values("rank")
+    late_states = st[st.late_share - st.benchmark_late_share > LATE_MARGIN]
+    if len(late_states):
+        s = late_states.iloc[0]
+        state_title = (
+            f"{STATE_NAMES.get(s.state, s.state)} is {_rank_words(int(s['rank']))} "
+            f"in sales, and {fmt_pct(s.late_share)} of its orders arrive late"
+        )
+    else:
+        state_title = "No state is late clearly more often than average"
     sl = blocks["seller"]
-    n_bad = sum(
-        cell_tone(r.late_share, r.benchmark_late_share, False, LATE_MARGIN) == "bad"
-        for r in sl.itertuples()
-    )
-    seller_title = (
-        f"The {len(sl)} biggest sellers hold {fmt_pct(sl.share_of_gmv.sum())} of GMV; "
-        f"{n_bad} of them deliver late more than 1 pp above the average"
+    n_bad = int((sl.late_share - sl.benchmark_late_share > LATE_MARGIN).sum())
+    if n_bad:
+        seller_title = (
+            f"Call first: {n_bad} of the {len(sl)} biggest sellers are late more "
+            "often than average"
+        )
+    else:
+        seller_title = f"None of the {len(sl)} biggest sellers is clearly late"
+    rv = blocks["review"].set_index("is_late").avg_review
+    plate = (
+        f"Late orders score {fmt_score(rv.get(1))} on average, "
+        f"on-time orders {fmt_score(rv.get(0))} (whole period)"
     )
     return {
         "headline": head,
         "sowhat": sowhat,
+        "plate": plate,
+        "link_title": link_title,
+        "link_note": link_note,
         "funnel_title": funnel_title,
-        "trend_title": trend_title,
+        "funnel_note": funnel_note,
         "category_title": category_title,
         "state_title": state_title,
         "seller_title": seller_title,
@@ -489,711 +475,309 @@ def load_blocks(con) -> dict[str, pd.DataFrame]:
     return {key: run_sql(con, name) for key, name in BLOCKS.items()}
 
 
-# ------------------------------------------------------------------ HTML page
+# ------------------------------------------------------------------ HTML parts
 
 
-def sparkline_svg(
-    values: list[float], width: int = 128, height: int = 32, label: str = ""
-) -> str:
-    """Tiny inline line chart: no axes, last point in the accent colour."""
-    vals = [v for v in values if v is not None and not pd.isna(v)]
-    if len(vals) < 2:
-        return ""
-    lo, hi = min(vals), max(vals)
-    span = (hi - lo) or 1.0
-    pad = 4
-    pts = [
-        (
-            pad + i * (width - 2 * pad) / (len(vals) - 1),
-            height - pad - (v - lo) / span * (height - 2 * pad),
+def _mix(a: str, b: str, share: float) -> str:
+    """Colour between hex colours a and b (share 0 gives a, 1 gives b)."""
+    pairs = [(int(a[i : i + 2], 16), int(b[i : i + 2], 16)) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * share):02X}" for x, y in pairs)
+
+
+def tile_color(late_share: float, benchmark: float) -> str:
+    """Grey at the average, orange when later, blue when earlier.
+
+    The colour is full at 9 percentage points from the average, so one extreme
+    state does not wash out the others.
+    """
+    if pd.isna(late_share):
+        return COLORS["neutral_tile"]
+    diff = late_share - benchmark
+    pole = COLORS["late"] if diff > 0 else COLORS["good"]
+    return _mix(COLORS["neutral_tile"], pole, min(1.0, abs(diff) / 0.09))
+
+
+def tile_map_svg(state: pd.DataFrame) -> str:
+    """Late share by customer state on a map of equal tiles."""
+    size, step = 58, 62
+    out = []
+    for r in state.itertuples():
+        col, row = TILES[r.state]
+        x, y = col * step, row * step
+        few = r.orders < FEW_ORDERS
+        tip = (
+            f"{STATE_NAMES.get(r.state, r.state)}\nLate: {fmt_pct(r.late_share)}\n"
+            f"Average review: {fmt_score(r.avg_review)}\n"
+            f"{fmt_int(r.orders)} orders, {fmt_brl(r.gmv)}"
+            + ("\nFew orders: read with care" if few else "")
         )
-        for i, v in enumerate(vals)
-    ]
-    path = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
-    x, y = pts[-1]
+        edge = f' stroke="{COLORS["muted"]}" stroke-dasharray="3 3"' if few else ""
+        fill = tile_color(r.late_share, r.benchmark_late_share)
+        num = "n/a" if pd.isna(r.late_share) else f"{100 * r.late_share:.1f}"
+        out.append(
+            f'<g data-tip="{html.escape(tip)}"><rect x="{x}" y="{y}" width="{size}" '
+            f'height="{size}" rx="8" fill="{fill}"'
+            f'{edge}/><text class="code" x="{x + 29}" y="{y + 25}" '
+            f'text-anchor="middle">{r.state}</text><text class="num" x="{x + 29}" '
+            f'y="{y + 43}" text-anchor="middle">{num}</text></g>'
+        )
     return (
-        f'<svg class="spark" width="{width}" height="{height}" role="img" '
-        f'aria-label="{html.escape(label or "last 12 months")}" '
-        f'viewBox="0 0 {width} {height}">'
-        f'<polyline points="{path}" fill="none" stroke="{BAR_GREY}" '
-        f'stroke-width="1.5" stroke-linejoin="round"/>'
-        f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{ACCENT}"/></svg>'
+        '<svg class="fluid" viewBox="-1 -1 370 494" role="img" '
+        f'aria-label="Late deliveries by state, percent">{"".join(out)}</svg>'
     )
 
 
-def _cards_html(cards: list[Card]) -> str:
-    out = []
-    for c in cards:
-        deltas = "".join(
-            f'<div class="delta {d.tone}">{html.escape(d.text)}</div>' for d in c.deltas
-        )
-        star = ' <span class="neutral">· North Star</span>' if c.north_star else ""
-        spark = sparkline_svg(
-            c.spark, label=f"{c.label}, last 12 months, latest value {c.value}"
-        )
-        cap = '<div class="spark-cap">last 12 months</div>' if spark else ""
-        out.append(
-            f'<div class="card"><div class="label">{html.escape(c.label)}{star}</div>'
-            f'<div class="value">{html.escape(c.value)}</div>{deltas}{spark}{cap}</div>'
-        )
-    return f'<div class="cards">{"".join(out)}</div>'
+def dot_counts(funnel: pd.DataFrame) -> dict[str, int]:
+    """Split 1,000 dots into lost, in progress and delivered.
+
+    The rounding remainder goes to `delivered`, the largest group, so the dots
+    always add up to 1,000.
+    """
+    total = funnel.loc[funnel.step_order == 1, "orders"].iloc[0]
+    n = {
+        kind: round(1000 * int(funnel.loc[funnel.kind == kind, "orders"].sum()) / total)
+        for kind in ("open", "loss")
+    }
+    return {
+        "delivered": 1000 - n["open"] - n["loss"],
+        "progress": n["open"],
+        "lost": n["loss"],
+    }
 
 
-def _table_html(df: pd.DataFrame, first_col: str, labels: list[str]) -> str:
-    """Rank, name, GMV with an inline bar, orders, late %, review (two tinted)."""
-    head = ["#", first_col, "GMV", "Orders", "Late %", "Avg review"]
-    top = df.gmv.max() or 1.0
+def dots_svg(counts: dict[str, int]) -> str:
+    """1,000 dots, filled column by column: delivered, in progress, lost."""
+    rows, step = 25, 12
+    fill = {"delivered": "grey", "progress": "progress", "lost": "late"}
+    order = [COLORS[fill[k]] for k in fill for _ in range(counts[k])]
+    dots = "".join(
+        f'<circle cx="{(i // rows + 0.5) * step:g}" cy="{(i % rows + 0.5) * step:g}" '
+        f'r="4" fill="{c}"/>'
+        for i, c in enumerate(order)
+    )
+    label = ", ".join(f"{k} {v}" for k, v in counts.items())
+    return (
+        f'<svg class="fluid" viewBox="0 0 {1000 // rows * step} {rows * step}" '
+        f'role="img" aria-label="Of 1,000 orders: {label}">{dots}</svg>'
+    )
+
+
+def table_html(df: pd.DataFrame, first_col: str, labels: list[str], top: float) -> str:
+    """Name, GMV with an inline bar, orders, late %, review (the last two tinted)."""
     rows = []
     for r, label in zip(df.itertuples(), labels, strict=True):
         late = cell_tone(r.late_share, r.benchmark_late_share, False, LATE_MARGIN)
         rev = cell_tone(r.avg_review, r.benchmark_review, True, REVIEW_MARGIN)
         rows.append(
-            "<tr>"
-            f"<td>{r.rank}</td><td>{html.escape(label)}</td>"
-            f'<td><div class="gmv"><div class="track"><div class="bar" '
-            f'style="width:{100 * r.gmv / top:.1f}%"></div></div>'
-            f'<span class="num">{fmt_brl(r.gmv)}</span></div></td>'
+            f"<tr><td>{html.escape(label)}</td>"
+            f'<td><i style="width:{48 * r.gmv / top:.1f}%"></i>'
+            f'<span class="num">{fmt_brl(r.gmv).removeprefix("BRL ")}</span></td>'
             f"<td>{fmt_int(r.orders)}</td>"
             f'<td class="cell-{late}">{fmt_pct(r.late_share)}</td>'
             f'<td class="cell-{rev}">{fmt_score(r.avg_review)}</td></tr>'
         )
-    cols = "".join(f"<th>{h}</th>" for h in head)
-    return f"<table><tr>{cols}</tr>{''.join(rows)}</table>"
-
-
-def _legend(bench_late: float, bench_review: float) -> str:
+    head = "".join(
+        f"<th>{h}</th>" for h in (first_col, "GMV, BRL", "Orders", "Late", "Review")
+    )
     return (
-        '<p class="note" style="margin-top:16px">Tinted cells are measured against '
-        f"the average of all orders in the window (late {fmt_pct(bench_late)}, review "
-        f"{fmt_score(bench_review)}): teal is better, orange is worse, by more than "
-        f"{100 * LATE_MARGIN:.0f} pp (late) or {REVIEW_MARGIN:.1f} points (review). "
-        "The bar in the GMV column is relative to the largest row of the table. An "
-        "order with items from several categories or sellers counts once in each.</p>"
+        f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
 
 
-def _style_axes(fig, height: int, unified: bool = False) -> None:
-    """Shared Plotly look: transparent, no axis lines, light y grid, one font."""
-    fig.update_layout(
-        height=height,
-        showlegend=False,
-        template="plotly_white",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font={"family": FONT_STACK, "size": 12, "color": MUTED},
-        margin={"l": 0, "r": 8, "t": 24, "b": 8},
-        hovermode="x unified" if unified else "closest",
-        hoverlabel={
-            "bgcolor": "white",
-            "bordercolor": BAR_GREY,
-            "font": {"family": FONT_STACK, "size": 12, "color": TEXT},
-        },
+def two_column_table(df: pd.DataFrame, first_col: str, labels: list[str]) -> str:
+    """One ranking split into two halves that share the same bar scale."""
+    half = (len(df) + 1) // 2
+    top = df.gmv.max() or 1.0
+    parts = [(df.iloc[:half], labels[:half]), (df.iloc[half:], labels[half:])]
+    cols = "".join(
+        f"<div>{table_html(d, first_col, names, top)}</div>" for d, names in parts
     )
-    fig.update_xaxes(showgrid=False, showline=False, zeroline=False)
-    fig.update_yaxes(gridcolor=GRID, showline=False, zeroline=False)
+    return f'<div class="cols">{cols}</div>'
 
 
-def funnel_figure(funnel: pd.DataFrame):
-    """Purchase steps as horizontal bars with direct drop-off labels."""
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
-
-    steps = funnel[funnel.kind == "step"].reset_index(drop=True)
-    side = funnel[funnel.kind != "step"].reset_index(drop=True)
-    drops = (steps.orders.shift(1) - steps.orders).fillna(0)
-    biggest = int(drops.iloc[1:].idxmax())
-    text = []
-    for i, r in enumerate(steps.itertuples()):
-        t = fmt_int(r.orders)
-        if i > 0:
-            t += (
-                f"   {fmt_pct(r.step_conversion)} of previous step · "
-                f"−{fmt_int(drops.iloc[i])}"
-            )
-        text.append(t)
-    fig = make_subplots(
-        rows=1,
-        cols=2,
-        column_widths=[0.68, 0.32],
-        horizontal_spacing=0.04,
-        subplot_titles=("Purchase steps reached", "Not delivered: lost or still open"),
-    )
-    fig.add_trace(
-        go.Bar(
-            y=steps.stage,
-            x=steps.orders,
-            orientation="h",
-            marker={
-                "color": [ACCENT if i == biggest else BAR_GREY for i in steps.index]
-            },
-            text=text,
-            textposition="outside",
-            textfont={"size": 12, "color": TEXT},
-            cliponaxis=False,
-            hovertemplate="%{y}: %{x:,} orders<extra></extra>",
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Bar(
-            y=side.stage,
-            x=side.orders,
-            orientation="h",
-            marker={"color": [WARM if k == "loss" else BAR_GREY for k in side.kind]},
-            text=[
-                f"{fmt_int(o)} · {fmt_pct(s, 2)} of purchased"
-                for o, s in zip(side.orders, side.share_of_purchased, strict=True)
-            ],
-            textposition="outside",
-            textfont={"size": 12, "color": TEXT},
-            cliponaxis=False,
-            hovertemplate="%{y}: %{x:,} orders<extra></extra>",
-        ),
-        row=1,
-        col=2,
-    )
-    fig.update_yaxes(autorange="reversed", showgrid=False)
-    fig.update_xaxes(visible=False)
-    fig.update_xaxes(range=[0, steps.orders.max() * 1.75], row=1, col=1)
-    fig.update_xaxes(range=[0, side.orders.max() * 2.6], row=1, col=2)
-    _style_axes(fig, 280)
-    fig.update_yaxes(showgrid=False)
-    for a, x in zip(
-        fig.layout.annotations, (0, fig.layout.xaxis2.domain[0]), strict=True
-    ):
-        a.update(x=x, xanchor="left", font={"size": 12, "color": MUTED})
-    return fig
-
-
-def trend_figure(trend: pd.DataFrame, last_order_day=None):
-    """Weekly orders and GMV (complete weeks), labelled peak and incomplete tail."""
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
-
-    t = trend[trend.is_complete_week == 1]
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.14,
-        subplot_titles=("Orders per week", "GMV per week (BRL)"),
-    )
-    for row, col, tmpl, name in (
-        (1, "orders", "%{y:,.0f}", "Orders"),
-        (2, "gmv", "BRL %{y:,.0f}", "GMV"),
-    ):
-        fig.add_trace(
-            go.Scatter(
-                x=t.week_start,
-                y=t[col],
-                name=name,
-                mode="lines",
-                line={"color": ACCENT, "width": 2},
-                hovertemplate=tmpl + "<extra></extra>",
-            ),
-            row=row,
-            col=1,
+def sellers_html(seller: pd.DataFrame) -> str:
+    """The biggest sellers, most late first, with the all-orders average marked."""
+    df = seller.sort_values(["late_share", "gmv"], ascending=False)
+    bench = df.benchmark_late_share.iloc[0]
+    scale = 1.05 * max(df.late_share.max(), bench) or 1.0
+    line = f'<b style="left:{100 * bench / scale:.1f}%"></b>'
+    out = [
+        '<div class="srow h"><span>Seller</span><span>GMV</span><span></span>'
+        "<span>Late</span><span>Review</span></div>"
+    ]
+    for r in df.itertuples():
+        late = cell_tone(r.late_share, bench, False, LATE_MARGIN)
+        low = cell_tone(r.avg_review, r.benchmark_review, True, REVIEW_MARGIN) == "bad"
+        tip = (
+            f"Seller {r.seller_id[:8]} ({r.seller_state or '?'})\n"
+            f"Late: {fmt_pct(r.late_share)}\n"
+            f"Average review: {fmt_score(r.avg_review)}\n"
+            f"{fmt_int(r.orders)} orders, {fmt_brl(r.gmv)}"
         )
-        last = t.iloc[-1]
-        label = fmt_int(last.orders) if col == "orders" else fmt_brl(last.gmv)
-        fig.add_annotation(
-            x=last.week_start,
-            y=last[col],
-            text=label,
-            showarrow=False,
-            xanchor="left",
-            xshift=6,
-            font={"size": 12, "color": ACCENT},
-            row=row,
-            col=1,
+        share = 0 if pd.isna(r.late_share) else 100 * r.late_share / scale
+        out.append(
+            f'<div class="srow" data-tip="{html.escape(tip)}">'
+            f"<span>{html.escape(r.seller_id[:8])}</span>"
+            f"<span>{fmt_brl(r.gmv).removeprefix('BRL ')}</span>"
+            f'<div class="lane"><i class="{"bad" if late == "bad" else ""}" '
+            f'style="width:{share:.1f}%"></i>{line}</div>'
+            f"<span>{fmt_pct(r.late_share)}</span>"
+            f'<span class="{"low" if low else ""}">'
+            f"{fmt_score(r.avg_review)}{' ▼' if low else ''}</span></div>"
         )
-    pk = peak_week(trend)
-    peak_x = pd.Timestamp(pk["start"])
-    fig.add_trace(
-        go.Scatter(
-            x=[peak_x],
-            y=[pk["orders"]],
-            mode="markers",
-            marker={"color": ACCENT, "size": 8},
-            hoverinfo="skip",
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_annotation(
-        x=peak_x,
-        y=pk["orders"],
-        text=f"{pk['name']}, {pk['start']:%d %b %Y}: {fmt_int(pk['orders'])} orders",
-        showarrow=False,
-        xanchor="right",
-        xshift=-10,
-        font={"size": 12, "color": TEXT},
-        row=1,
-        col=1,
-    )
-    # the incomplete tail: the data thins out, so these weeks are not drawn
-    tail_start = pd.Timestamp(t.week_start.max()) + pd.Timedelta(days=7)
-    end_day = pd.Timestamp(last_order_day or trend.week_start.max()) + pd.Timedelta(
-        days=1
-    )
-    last_day = end_day - pd.Timedelta(days=1)
-    if end_day > tail_start:
-        for row in (1, 2):
-            fig.add_vrect(
-                x0=tail_start,
-                x1=end_day,
-                fillcolor=BAR_LIGHT,
-                opacity=0.7,
-                line_width=0,
-                layer="below",
-                row=row,
-                col=1,
-            )
-        fig.add_annotation(
-            yref="y domain",
-            y=1.0,
-            text=f"Shaded: not drawn, orders thin out in {last_day:%b %Y}",
-            showarrow=False,
-            xref="x domain",
-            x=1,
-            xanchor="right",
-            yanchor="bottom",
-            yshift=6,
-            font={"size": 11, "color": MUTED},
-        )
-        fig.update_xaxes(range=[t.week_start.min(), end_day])
-    fig.update_yaxes(rangemode="tozero", tickformat=",")
-    _style_axes(fig, 520, unified=True)
-    fig.update_xaxes(hoverformat="%d %b %Y", tickformat="%b %Y")
-    for a in fig.layout.annotations[:2]:
-        a.update(x=0, xanchor="left", font={"size": 12, "color": MUTED})
-    return fig
+    return "".join(out)
 
 
-PLOT_CONFIG = {"displayModeBar": False, "responsive": True, "displaylogo": False}
+def _script_json(data: dict) -> str:
+    """JSON that is safe inside a <script> tag."""
+    return json.dumps(data, ensure_ascii=False, allow_nan=False).replace("</", "<\\/")
+
+
+def _css() -> str:
+    """Font (embedded, so the page needs no network), colour variables, styles."""
+    font = (WEB_DIR / "montserrat-latin-wght-normal.woff2").read_bytes()
+    face = (
+        "@font-face{font-family:Montserrat;font-weight:100 900;"
+        "src:url(data:font/woff2;base64,"
+        f"{base64.b64encode(font).decode()}) format('woff2')}}"
+    )
+    names = ";".join(f"--{k.replace('_', '-')}:{v}" for k, v in COLORS.items())
+    css = (WEB_DIR / "dashboard.css").read_text(encoding="utf-8")
+    return f"{face}\n:root{{{names}}}\n{css}"
 
 
 def build_html(blocks: dict[str, pd.DataFrame], generated: date | None = None) -> str:
-    """Assemble the whole page as one HTML string."""
+    """Assemble the whole page as one HTML string without external files."""
     generated = generated or date.today()
-    cards = make_cards(blocks["kpi"], blocks["monthly"])
-    s = story(blocks)
+    s = {k: html.escape(v) for k, v in story(blocks).items()}
+    last_month = blocks["kpi"].set_index("period").loc["current"].month_start
+    data = {
+        "months": month_cards(blocks["monthly"], last_month, blocks["trend"]),
+        "names": METRIC_NAMES,
+        "colors": COLORS,
+        "high_late": HIGH_LATE_MONTH,
+    }
     meta = blocks["meta"].iloc[0]
     cat, state, seller = blocks["category"], blocks["state"], blocks["seller"]
-    bench_late = cat.benchmark_late_share.iloc[0]
-    bench_review = cat.benchmark_review.iloc[0]
-    cur_month = month_label(
-        blocks["kpi"].set_index("period").loc["current"].month_start
-    )
-
-    funnel_html = funnel_figure(blocks["funnel"]).to_html(
-        full_html=False, include_plotlyjs="cdn", config=PLOT_CONFIG
-    )
-    trend_html = trend_figure(blocks["trend"], meta.last_order_date).to_html(
-        full_html=False, include_plotlyjs=False, config=PLOT_CONFIG
-    )
-    cat_tbl = _table_html(
-        cat, "Product category", [humanize_category(c) for c in cat.category]
-    )
-    state_tbl = _table_html(
-        state, "Customer state", [state_label(c) for c in state.state]
-    )
-    seller_tbl = _table_html(
-        seller,
-        "Seller (first 8 characters of the id)",
-        [seller_label(r.seller_id, r.seller_state) for r in seller.itertuples()],
+    bench = fmt_pct(cat.benchmark_late_share.iloc[0])
+    bench_review = fmt_score(cat.benchmark_review.iloc[0])
+    dots = dot_counts(blocks["funnel"])
+    steps = "".join(
+        f"<dt>{html.escape(r.stage)}</dt><dd>{fmt_int(r.orders)}</dd>"
+        for r in blocks["funnel"].itertuples()
+        if r.kind == "step"
     )
     first = pd.Timestamp(meta.first_order_date).strftime("%Y-%m-%d")
     last = pd.Timestamp(meta.last_order_date).strftime("%Y-%m-%d")
-    e = html.escape
+    tint_note = (
+        f"Orange: worse than the average of all orders ({bench} late, review "
+        f"{bench_review}) by more than {100 * LATE_MARGIN:.0f} pp or "
+        f"{REVIEW_MARGIN:.1f} points. Blue: better by the same margin."
+    )
+    js = (WEB_DIR / "dashboard.js").read_text(encoding="utf-8")
+    c = COLORS
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Olist: Sales &amp; Operations dashboard</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="{FONT_URL}">
-<style>{CSS}</style></head>
-<body><div class="page">
-<header>
-<p class="kicker">Olist marketplace · Sales &amp; Operations</p>
-<h1>{e(s["headline"])}</h1>
-<p class="sowhat">{e(s["sowhat"])}</p>
-<p class="note">Portfolio project: the requirements are simulated (no real client),
-the data is the public Olist dataset. Cards show {e(cur_month)}, the last complete
-month; definitions are in <code>docs/dashboard_spec.md</code>.</p>
+<style>{_css()}</style></head>
+<body><main class="board">
+<header class="head">
+<div class="kick"><span>Olist marketplace, sales &amp; operations</span></div>
+<h1>{s["headline"]}</h1>
+<p>{s["sowhat"]}</p>
 </header>
 
-{_cards_html(cards)}
-
-<section>
-<h2>{e(s["funnel_title"])}</h2>
-{funnel_html}
-<p class="note">Whole analysis window. A step counts when its timestamp is filled in.
-The accent bar marks the biggest drop between two steps.</p>
+<section class="tile sales">
+<div class="row"><div><div class="lab" id="sales-lab"></div>
+<div class="big" id="sales-val"></div><div id="sales-delta"></div></div>
+<div class="seg" id="metric" role="group" aria-label="Metric in the chart">
+<button data-metric="gmv" aria-pressed="true">GMV</button>
+<button data-metric="orders" aria-pressed="false">Orders</button>
+<button data-metric="aov" aria-pressed="false">Order value</button></div></div>
+<div class="chart" id="sales-chart"></div>
+<p class="sub">Choose a month here or in the chart below: every figure above the map
+follows. Yellow tick: same month a year before.</p>
 </section>
 
-<section>
-<h2>{e(s["trend_title"])}</h2>
-{trend_html}
-<p class="note">Complete weeks only; the shaded part is not drawn because order
-volume thins out at the very end of the data.</p>
+<section class="tile late"><div class="lab" id="late-lab"></div>
+<div class="big" id="late-val"></div><div id="late-delta"></div>
+<p>{s["plate"]}</p></section>
+
+<div id="kpis" style="display:contents"></div>
+
+<section class="tile wide"><h2>{s["link_title"]}</h2>
+<p class="sub">{s["link_note"]}</p>
+<div class="chart" id="link-chart"></div></section>
+
+<section class="tile map"><h2>{s["state_title"]}</h2>
+<p class="sub">Late deliveries by customer state, %. Whole period.</p>
+{tile_map_svg(state)}
+<div class="key"><span><i style="background:{c["late"]}"></i>late more often
+than the {bench} average</span>
+<span><i style="background:{c["good"]}"></i>less often</span>
+<span><i style="border:1px dashed {c["muted"]}"></i>under {FEW_ORDERS} orders</span>
+</div></section>
+
+<section class="tile sellers"><h2>{s["seller_title"]}</h2>
+<p class="sub">{len(seller)} biggest sellers by GMV (BRL), most late first. Whole
+period. Dashed line: average of all orders, {bench}.</p>
+{sellers_html(seller)}</section>
+
+<section class="tile reach"><h2>{s["funnel_title"]}</h2>
+<p class="sub">One dot is about {fmt_int(round(meta.window_orders / 1000))} orders.
+Whole period. {s["funnel_note"]}</p>
+{dots_svg(dots)}
+<ul><li><i style="background:{c["grey"]}"></i><b>{dots["delivered"]}</b>delivered</li>
+<li><i style="background:{c["progress"]}"></i><b>{dots["progress"]}</b>in progress</li>
+<li><i style="background:{c["late"]}"></i><b>{dots["lost"]}</b>canceled or
+unavailable</li></ul>
+<dl>{steps}</dl></section>
+
+<section class="tile wide"><h2>{s["category_title"]}</h2>
+<p class="sub">Whole period. {tint_note}</p>
+{two_column_table(cat, "Category", [humanize_category(x) for x in cat.category])}
 </section>
 
-<section>
-<h2>Where the money and the delays are</h2>
-<div class="two">
-<div><p class="tbl-title">{e(s["category_title"])}</p>{cat_tbl}</div>
-<div><p class="tbl-title">{e(s["state_title"])}</p>{state_tbl}</div>
-</div>
-{_legend(bench_late, bench_review)}
-</section>
+<details class="tile wide"><summary>All {len(state)} states as a table</summary>
+{two_column_table(state, "State", [state_label(x) for x in state.state])}</details>
 
-<section>
-<h2>{e(s["seller_title"])}</h2>
-<div class="narrow">{seller_tbl}</div>
-</section>
-
-<div class="footer">
-<b>Data source:</b> Olist Brazilian E-Commerce Public Dataset (Kaggle); orders
-purchased {first} to {last} (analysis window), {fmt_int(meta.window_orders)} orders,
-{fmt_int(meta.sales_orders)} of them sales orders with total GMV
-{fmt_brl(meta.total_gmv)}. Data: Olist, CC BY-NC-SA 4.0.<br>
-<b>Requirements:</b> simulated for this portfolio project.
+<footer class="foot"><b>Data source:</b> Olist Brazilian E-Commerce Public Dataset
+(Kaggle); orders purchased {first} to {last} (analysis window),
+{fmt_int(meta.window_orders)} orders, {fmt_int(meta.sales_orders)} of them sales orders
+with total GMV {fmt_brl(meta.total_gmv)}. Data: Olist, CC BY-NC-SA 4.0. “Late” means
+delivered after the estimated date. Months after {month_label(last_month)} are not
+shown, because orders thin out at the end of the data. An order with items from several
+categories or sellers counts once in each.<br>
+<b>Requirements:</b> simulated for this portfolio project (no real client).
 <b>Updated:</b> {generated:%Y-%m-%d} (static snapshot; refresh with
-<code>python -m pa.dashboard</code>). Analysis: Anastasia Kalugina.
-</div>
-</div></body></html>
+<code>python -m pa.dashboard</code>). Analysis: Anastasia Kalugina.</footer>
+</main><div id="tip" role="status"></div>
+<script type="module">const DATA = {_script_json(data)};
+{js}</script></body></html>
 """
 
 
 # ---------------------------------------------------------------- PNG preview
 
 
-def _pick_font() -> str:
-    """Inter or IBM Plex Sans when installed, otherwise DejaVu Sans."""
-    from matplotlib import font_manager
+def screenshot(html_path: Path, png_path: Path, width: int = 1440) -> None:
+    """Save a picture of the built page (for the README).
 
-    have = {f.name for f in font_manager.fontManager.ttflist}
-    for name in ("Inter", "IBM Plex Sans"):
-        if name in have:
-            return name
-    return "DejaVu Sans"
+    Uses Playwright, which is optional: `pip install playwright` and
+    `playwright install chromium`. The picture is the page itself, so it cannot
+    drift away from it.
+    """
+    from playwright.sync_api import sync_playwright
 
-
-def build_png(blocks: dict[str, pd.DataFrame], path: Path) -> None:
-    """Static preview for the README, in the same visual language as the page."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.dates as mdates
-    import matplotlib.pyplot as plt
-
-    plt.rcParams["font.family"] = _pick_font()
-    plt.rcParams["text.color"] = TEXT
-    plt.rcParams["axes.facecolor"] = PAGE_BG
-    cards = make_cards(blocks["kpi"], blocks["monthly"])
-    s = story(blocks)
-    fig = plt.figure(figsize=(15, 16), facecolor=PAGE_BG)
-    gs = fig.add_gridspec(
-        5,
-        10,
-        height_ratios=[1.7, 1.6, 2.3, 3.2, 4.4],
-        hspace=0.5,
-        wspace=0.9,
-        left=0.11,
-        right=0.95,
-        top=0.97,
-        bottom=0.03,
-    )
-
-    def clean(ax, keep_left=False):
-        for sp in ("top", "right", "bottom", "left"):
-            ax.spines[sp].set_visible(False)
-        ax.tick_params(length=0, labelcolor=MUTED, labelsize=9)
-        if not keep_left:
-            ax.set_yticks([])
-
-    # header: kicker, headline, so-what
-    ax = fig.add_subplot(gs[0, :])
-    ax.axis("off")
-    ax.text(
-        0,
-        1.0,
-        "OLIST MARKETPLACE · SALES & OPERATIONS",
-        fontsize=9,
-        color=ACCENT,
-        fontweight="bold",
-        va="top",
-    )
-    ax.text(
-        0,
-        0.86,
-        textwrap.fill(s["headline"], 78),
-        fontsize=19,
-        fontweight="bold",
-        va="top",
-        linespacing=1.3,
-    )
-    ax.text(
-        0,
-        0.12,
-        textwrap.fill(s["sowhat"], 120),
-        fontsize=10.5,
-        va="top",
-        linespacing=1.4,
-    )
-    ax.text(
-        0,
-        -0.55,
-        "Requirements are simulated; data: public Olist dataset.",
-        fontsize=8.5,
-        color=MUTED,
-        va="top",
-    )
-
-    # cards with sparklines
-    for i, card in enumerate(cards):
-        ax = fig.add_subplot(gs[1, 2 * i : 2 * i + 2])
-        ax.axis("off")
-        ax.set_xlim(0, 1)
-        ax.set_ylim(0, 1)
-        ax.text(
-            0,
-            0.97,
-            card.label + (" · North Star" if card.north_star else ""),
-            fontsize=8,
-            color=MUTED,
-            va="top",
-        )
-        ax.text(0, 0.80, card.value, fontsize=19, fontweight="bold", va="top")
-        for j, d in enumerate(card.deltas):
-            ax.text(
-                0,
-                0.45 - 0.14 * j,
-                d.text,
-                fontsize=7.8,
-                color=TONE_COLOR[d.tone],
-                va="top",
-            )
-        vals = [v for v in card.spark if pd.notna(v)]
-        if len(vals) > 1:
-            inset = ax.inset_axes([0, -0.02, 0.9, 0.2])
-            inset.axis("off")
-            inset.plot(range(len(vals)), vals, color=BAR_GREY, lw=1.5)
-            inset.plot(len(vals) - 1, vals[-1], "o", color=ACCENT, ms=4)
-            inset.margins(0.05, 0.2)
-
-    # funnel
-    fun = blocks["funnel"]
-    steps = fun[fun.kind == "step"].reset_index(drop=True)
-    drops = (steps.orders.shift(1) - steps.orders).fillna(0)
-    biggest = int(drops.iloc[1:].idxmax())
-    ax = fig.add_subplot(gs[2, :])
-    ax.set_title(
-        textwrap.fill(s["funnel_title"], 130),
-        loc="left",
-        fontsize=12,
-        fontweight="bold",
-        pad=10,
-    )
-    ax.barh(
-        steps.stage,
-        steps.orders,
-        color=[ACCENT if i == biggest else BAR_GREY for i in steps.index],
-        height=0.62,
-    )
-    for y, r in enumerate(steps.itertuples()):
-        t = fmt_int(r.orders)
-        if y > 0:
-            t += (
-                f"   {fmt_pct(r.step_conversion)} of previous step · "
-                f"−{fmt_int(drops[y])}"
-            )
-        ax.text(r.orders + steps.orders.max() * 0.01, y, t, va="center", fontsize=9)
-    ax.set_xlim(0, steps.orders.max() * 1.6)
-    ax.invert_yaxis()
-    clean(ax, keep_left=True)
-    ax.set_xticks([])
-    ax.tick_params(labelsize=10, labelcolor=TEXT)
-    side = fun[fun.kind != "step"]
-    lost = "  ·  ".join(
-        f"{r.stage.lower()} {fmt_int(r.orders)} ({fmt_pct(r.share_of_purchased, 2)})"
-        for r in side.itertuples()
-    )
-    ax.text(
-        0,
-        -0.04,
-        "Not delivered: " + lost,
-        transform=ax.transAxes,
-        fontsize=8.5,
-        color=MUTED,
-        va="top",
-    )
-
-    # trend: two stacked panels, direct labels, annotated peak and tail
-    trend = blocks["trend"]
-    t = trend[trend.is_complete_week == 1]
-    pk = peak_week(trend)
-    sub = gs[3, :].subgridspec(2, 1, hspace=0.45)
-    tail0 = pd.Timestamp(t.week_start.max()) + pd.Timedelta(days=7)
-    tail1 = pd.Timestamp(blocks["meta"].iloc[0].last_order_date) + pd.Timedelta(days=1)
-    for k, (col, ttl, lab) in enumerate(
-        (("orders", "Orders per week", fmt_int), ("gmv", "GMV per week (BRL)", fmt_brl))
-    ):
-        ax = fig.add_subplot(sub[k])
-        if k == 0:
-            ax.set_title(
-                textwrap.fill(s["trend_title"], 130),
-                loc="left",
-                fontsize=12,
-                fontweight="bold",
-                pad=22,
-            )
-        ax.text(0, 1.02, ttl, transform=ax.transAxes, fontsize=9, color=MUTED)
-        ax.plot(t.week_start, t[col], color=ACCENT, lw=2)
-        ax.axvspan(tail0, tail1, color=BAR_LIGHT, lw=0)
-        ax.set_xlim(t.week_start.min(), tail1)
-        ax.set_ylim(bottom=0)
-        ax.grid(axis="y", color=GRID, lw=0.8)
-        ax.set_axisbelow(True)
-        clean(ax, keep_left=True)
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
-        ax.yaxis.set_major_formatter(lambda v, _: f"{v:,.0f}")
-        ax.text(
-            t.week_start.iloc[-1],
-            t[col].iloc[-1],
-            "  " + lab(t[col].iloc[-1]),
-            color=ACCENT,
-            fontsize=9,
-            va="center",
-        )
-        if k == 0:
-            px = pd.Timestamp(pk["start"])
-            ax.plot(px, pk["orders"], "o", color=ACCENT, ms=5)
-            ax.text(
-                px - pd.Timedelta(days=8),
-                pk["orders"],
-                f"{pk['name']}, {pk['start']:%d %b %Y}: {fmt_int(pk['orders'])} orders",
-                ha="right",
-                va="center",
-                fontsize=9,
-            )
-            ax.text(
-                tail0 + (tail1 - tail0) / 2,
-                ax.get_ylim()[1] * 0.97,
-                f"Not shown:\norders thin\nout in {tail1 - pd.Timedelta(days=1):%b %Y}",
-                ha="center",
-                va="top",
-                fontsize=7.5,
-                color=MUTED,
-            )
-        if k == 0:
-            ax.set_xticklabels([])
-
-    # tables: top 8 categories and top 8 sellers, inline bars, two tinted cells
-    def draw_table(spec, df, labels, title):
-        axt = fig.add_subplot(spec)
-        axt.axis("off")
-        n = len(df)
-        axt.set_xlim(0, 1)
-        axt.set_ylim(n + 1.2, -2.6)
-        axt.text(
-            0,
-            -1.9,
-            textwrap.fill(title, 62),
-            fontsize=10.5,
-            fontweight="bold",
-            va="top",
-            linespacing=1.3,
-        )
-        cols = {"gmv": 0.66, "orders": 0.79, "late": 0.90, "rev": 1.0}
-        for key, label in (
-            ("gmv", "GMV"),
-            ("orders", "Orders"),
-            ("late", "Late %"),
-            ("rev", "Review"),
-        ):
-            axt.text(
-                cols[key], 0, label, ha="right", va="center", fontsize=8, color=MUTED
-            )
-        axt.plot([0, 1], [0.55, 0.55], color=BAR_GREY, lw=0.8)
-        top = df.gmv.max()
-        pick = {"good": ACCENT_TINT, "bad": WARM_TINT}
-        for i, (r, label) in enumerate(zip(df.itertuples(), labels, strict=True), 1):
-            axt.barh(
-                i,
-                0.22 * r.gmv / top,
-                left=cols["gmv"] - 0.22,
-                height=0.62,
-                color=BAR_LIGHT,
-            )
-            axt.text(0, i, label, va="center", fontsize=8.5)
-            axt.text(
-                cols["gmv"], i, fmt_brl(r.gmv), ha="right", va="center", fontsize=8.5
-            )
-            axt.text(
-                cols["orders"],
-                i,
-                fmt_int(r.orders),
-                ha="right",
-                va="center",
-                fontsize=8.5,
-            )
-            for key, val, tone in (
-                (
-                    "late",
-                    fmt_pct(r.late_share),
-                    cell_tone(r.late_share, r.benchmark_late_share, False, LATE_MARGIN),
-                ),
-                (
-                    "rev",
-                    fmt_score(r.avg_review),
-                    cell_tone(r.avg_review, r.benchmark_review, True, REVIEW_MARGIN),
-                ),
-            ):
-                if tone:
-                    axt.add_patch(
-                        plt.Rectangle(
-                            (cols[key] - 0.085, i - 0.45),
-                            0.095,
-                            0.9,
-                            color=pick[tone],
-                            lw=0,
-                        )
-                    )
-                axt.text(
-                    cols[key] - 0.005, i, val, ha="right", va="center", fontsize=8.5
-                )
-
-    cat = blocks["category"].head(8)
-    draw_table(
-        gs[4, :5],
-        cat,
-        [humanize_category(c) for c in cat.category],
-        s["category_title"],
-    )
-    sel = blocks["seller"].head(8)
-    draw_table(
-        gs[4, 5:],
-        sel,
-        [seller_label(r.seller_id, r.seller_state) for r in sel.itertuples()],
-        s["seller_title"],
-    )
-    fig.text(
-        0.11,
-        0.012,
-        "Tint: teal better, orange worse than the all-orders average "
-        "(late: 1 pp, review: 0.1 points). Tables show the top 8 rows; the HTML has "
-        "15 rows and all states. Data: Olist, CC BY-NC-SA 4.0.",
-        fontsize=8,
-        color=MUTED,
-    )
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=110, facecolor=PAGE_BG)
-    plt.close(fig)
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        page.goto(html_path.resolve().as_uri())
+        page.evaluate("document.fonts.ready")
+        page.screenshot(path=png_path, full_page=True)
+        browser.close()
 
 
 # ------------------------------------------------------------------------ CLI
@@ -1206,9 +790,12 @@ def main(argv: list[str] | None = None) -> int:
         "--html", type=Path, default=config.DASHBOARD_DIR / "olist_dashboard.html"
     )
     parser.add_argument(
-        "--png", type=Path, default=config.FIGURES_DIR / "olist_dashboard_preview.png"
+        "--png",
+        type=Path,
+        nargs="?",
+        const=config.FIGURES_DIR / "olist_dashboard_preview.png",
+        help="also save a screenshot for the README (needs playwright)",
     )
-    parser.add_argument("--no-png", action="store_true", help="skip the PNG preview")
     args = parser.parse_args(argv)
     if not args.db.exists():
         print(
@@ -1223,8 +810,12 @@ def main(argv: list[str] | None = None) -> int:
     args.html.parent.mkdir(parents=True, exist_ok=True)
     args.html.write_text(build_html(blocks), encoding="utf-8")
     print(f"wrote {args.html}")
-    if not args.no_png:
-        build_png(blocks, args.png)
+    if args.png:
+        try:
+            screenshot(args.html, args.png)
+        except ImportError:
+            print("no PNG: playwright is not installed", file=sys.stderr)
+            return 1
         print(f"wrote {args.png}")
     return 0
 

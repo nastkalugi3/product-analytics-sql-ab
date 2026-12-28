@@ -18,5 +18,5 @@ for nb in notebooks/01_olist_sql_analytics.ipynb \
           notebooks/03_ab_analysis.ipynb; do
     jupyter nbconvert --to notebook --execute --inplace "$nb"
 done
-python -m pa.dashboard       # reports/dashboard/olist_dashboard.html + preview PNG
+python -m pa.dashboard       # reports/dashboard/olist_dashboard.html
 echo "done: notebooks executed, figures in reports/figures/, dashboard in reports/dashboard/"

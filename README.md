@@ -29,8 +29,8 @@ No machine learning here on purpose: the point is queries and experiment statist
 |---|---|
 | Olist SQL (11 queries), notebook 01 | done, executed, outputs saved |
 | Criteo A/B (v2.1, 13,979,592 users), notebooks 02 and 03 | done, executed on the full data, outputs saved |
-| Olist dashboard (spec, 6 SQL blocks, HTML + PNG) | done: `python -m pa.dashboard` rebuilds it from the local database; requirements are simulated |
-| Unit tests for stats, SQL and the dashboard, CI | done: 134 tests pass, `ruff check .` clean |
+| Olist dashboard (spec, 9 SQL queries, HTML + PNG) | done: `python -m pa.dashboard` rebuilds it from the local database; requirements are simulated |
+| Unit tests for stats, SQL and the dashboard, CI | done: 146 tests pass, `ruff check .` clean |
 
 Notebook 02 (design) was written before the outcomes were read; its choices are in
 `docs/preregistration.json` and were not changed afterwards. Notebook 03 adds a
@@ -98,25 +98,26 @@ Olist figures. The spec also lists the data-quality problems I checked before
 drawing anything (for example 99,092 `customer_id`s but only 95,774 real customers in
 the window, and a data tail that thins out in the last days of August 2018).
 
-The page opens with a one-sentence headline and a "so what" line (both written from
-the query results at build time), then follows a fixed order: KPI cards with a
-12-month sparkline and arrows, funnel, weekly trend with the Black Friday week and the
-thin data tail annotated, tables with inline bars and two tinted cells per row
-(categories, states, sellers: the analogue of a "per-manager" table), and a footer
-with source, licence and window dates. Greys for context, one teal accent, orange only
-for bad, an arrow and a sign next to every delta, no pie charts. Why it looks like
-this, with sources: [docs/dashboard_design.md](docs/dashboard_design.md) (also in
+The page opens with a one-sentence headline and a "so what" line, both written from
+the query results at build time. Below them, a sales plate and a late-delivery plate show
+the big numbers of one month. **Click any month and every figure above the map follows**,
+with the change against the month before and the same month a year ago. Then the main
+finding: in months with more late deliveries, reviews were lower (correlation -0.91 over
+19 months; a link, not a proof of cause). Under it, a tile map of late deliveries by
+state, the biggest sellers sorted by late share, 1,000 dots for the orders that reach the
+customer, and the top categories. Orange always means late or worse than average, blue
+means better, and an arrow and a sign repeat the meaning. Why it looks like this, with
+the works that inspired it: [docs/dashboard_design.md](docs/dashboard_design.md) (also in
 [Russian](docs/dashboard_design.ru.md)).
 
-![Dashboard preview: headline and so-what line, five KPI cards with sparklines, a funnel with the biggest drop in teal, a weekly trend with the Black Friday week marked, and tables of categories and sellers with tinted late and review cells](reports/figures/olist_dashboard_preview.png)
+![Dashboard: a plum plate with monthly GMV, an orange plate with the 3.4% late share, a chart where reviews drop in the months with most late deliveries, a tile map of Brazil, sellers sorted by late share, and 1,000 dots of which 971 are delivered orders](reports/figures/olist_dashboard_preview.png)
 
 **[Open the interactive dashboard](https://nastkalugi3.github.io/product-analytics-sql-ab/reports/dashboard/olist_dashboard.html)** (GitHub Pages).
 
-*Preview drawn with matplotlib. The source file is
-[`reports/dashboard/olist_dashboard.html`](reports/dashboard/olist_dashboard.html);
-Plotly is loaded from a CDN, so without internet the cards and tables render but
-the funnel and trend charts do not. Figures: computed from Olist data,
-CC BY-NC-SA 4.0, credit: Olist.*
+*The preview is a screenshot of the page. The source file is
+[`reports/dashboard/olist_dashboard.html`](reports/dashboard/olist_dashboard.html), one
+file that also works offline. Figures: computed from Olist data, CC BY-NC-SA 4.0,
+credit: Olist.*
 
 Numbers on the page (July 2018, the last complete month, from the generated output):
 
@@ -144,10 +145,12 @@ month that passes a completeness rule (see spec, section 4 and 8).
 
 **Open or rebuild.** `PYTHONPATH=src python -m pa.dashboard` (needs
 `data/olist.duckdb` from `python -m pa.data build`) writes
-`reports/dashboard/olist_dashboard.html` and the preview PNG (paths can be changed with
-`PA_DASHBOARD_DIR` and `PA_FIGURES_DIR`). The generated files are
-aggregates and are committed; the data is not. Not built: filters (period, department)
-and alerts; they are described in the spec as what a BI tool would add.
+`reports/dashboard/olist_dashboard.html`. Add `--png` to refresh the preview picture as
+well: it is a screenshot of the page and needs `pip install playwright` and
+`playwright install chromium`. Paths can be changed with `PA_DASHBOARD_DIR` and
+`PA_FIGURES_DIR`. The generated files are aggregates and are committed; the data is not.
+Not built: a department filter, a month filter for the map and the tables, and alerts;
+they are described in the spec as what a BI tool would add.
 
 ## Data and licences
 
@@ -189,9 +192,10 @@ download data or run notebooks.
 sql/schema/olist_views.sql   helper views and the analysis window
 sql/olist/01..11_*.sql       one business question per file
 sql/ab/01..05_*.sql          A/B queries on the Criteo parquet file
-sql/dashboard/00..06_*.sql   one query per dashboard block
+sql/dashboard/00..08_*.sql   one query per dashboard block
 src/pa/                      config, data download/build, DB helpers, statistics,
                              dashboard builder (pa.dashboard)
+src/pa/web/                  dashboard styles, script and font (Montserrat, SIL OFL 1.1)
 notebooks/                   01 Olist SQL, 02 A/B design, 03 A/B analysis
 docs/dashboard_spec.md       simulated requirements for the dashboard (also in Russian)
 reports/dashboard/           generated interactive dashboard (HTML)

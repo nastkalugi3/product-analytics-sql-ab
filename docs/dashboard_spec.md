@@ -50,15 +50,18 @@ One definition per metric, used in every block. Source files are in
 | Metric | Exact formula | SQL source | Grain |
 |---|---|---|---|
 | Sales order | order in the analysis window (purchased 2017-01-01 to 2018-08-31), status not `canceled` or `unavailable`, with at least one item | view `sales_orders` | order |
-| GMV | `SUM(price + freight_value)` over the items of sales orders | `01_kpi_cards`, `03_weekly_trend`, `04`-`06` | month, week, category, state, seller |
+| GMV | `SUM(price + freight_value)` over the items of sales orders | `01_kpi_cards`, `03_weekly_trend`, `04`-`07` | month, week, category, state, seller |
 | Orders | `COUNT` of sales orders | same | same |
-| Average order value (AOV) | GMV / Orders | `01_kpi_cards`, `03_weekly_trend` | month, week |
-| Late deliveries, % | delivered orders with `delivered date > estimated date`, divided by delivered orders. Delivered = status `delivered` and the delivery timestamp filled. Dates are compared as dates (estimates have no time of day) | `01_kpi_cards`, `04`-`06` | month, category, state, seller |
-| Average review score | mean over orders of the order's mean `review_score` (one order can have several reviews). Orders without a review are left out | `01_kpi_cards`, `04`-`06` | same |
+| Average order value (AOV) | GMV / Orders | `01_kpi_cards`, `03_weekly_trend`, `07_monthly_series` | month, week |
+| Late deliveries, % | delivered orders with `delivered date > estimated date`, divided by delivered orders. Delivered = status `delivered` and the delivery timestamp filled. Dates are compared as dates (estimates have no time of day) | `01_kpi_cards`, `04`-`08` | month, category, state, seller |
+| Average review score | mean over orders of the order's mean `review_score` (one order can have several reviews). Orders without a review are left out | `01_kpi_cards`, `04`-`08` | same, and late vs on-time orders |
 | Step conversion | orders that reached a step / orders that reached the previous step | `02_funnel` | funnel step |
 | Share of purchased | orders at a step (or lost) / all purchased orders in the window | `02_funnel` | funnel step |
 | Share of GMV | segment GMV / total GMV in the window | `04`-`06` | category, state, seller |
 | Month of an order | month of the purchase timestamp | `01_kpi_cards`, `03_weekly_trend` | month, week |
+
+Files `07_monthly_series` (every month) and `08_late_vs_ontime` (late against on-time
+orders) use the same definitions.
 
 Rules that matter:
 
@@ -76,10 +79,11 @@ Rules that matter:
   with the card month (all late orders divided by all delivered orders), next to the
   median of the 12 monthly late shares. The median is given because single months
   (2017-11 and 2018-03 are far above the rest) pull the pooled share up.
-- **Trend headline:** compares the last 4 complete weeks with the same 4 weeks a year
-  earlier (364 days back). The first weeks of 2017 are not used as a baseline: that
-  is the ramp-up of the data (about 270 orders a week against about 900 by July 2017).
-- **Highlighting:** a table cell is tinted teal (better) or orange (worse) when it
+- **Peak week:** the complete week with the most orders. It is called "Black Friday week"
+  when it contains the day after the fourth Thursday of November.
+- **Months with many late deliveries** (orange in the month chart): more than 10% late.
+  This limit is my simulated choice.
+- **Highlighting:** a table cell is tinted blue (better) or orange (worse) when it
   is better or worse than the all-orders average (late 6.79%, review 4.12 in the window) by more than 1
   percentage point (late) or 0.1 score points (review). These margins are my
   simulated choice; the "client" would set real ones.
@@ -108,15 +112,16 @@ status (96,211 delivered) differ slightly because of the timestamp gaps in secti
 
 ## 6. Slices
 
-- Time: month (cards), week (trend).
+- Time: month (the reader picks it on the page), week (only for the Black Friday note).
 - Product category (top 15 by GMV, English names from the translation table).
 - Customer state (all 27, with full state names).
 - Seller (top 15 by GMV; shown as the first 8 characters of the id plus the seller's
   state, because the data has no seller names).
 
-Filters (period, department) are **not built**: the output is one static HTML file.
-In a BI tool (DataLens, Metabase, Power BI) these would be dashboard filters over the
-same queries.
+The month can be chosen for all figures above the map. The map, sellers, orders and
+categories always show the whole period: one month has too few orders in small states.
+A department filter is **not built**. In a BI tool (DataLens, Metabase, Power BI) it
+would be a dashboard filter over the same queries.
 
 ## 7. Refresh
 
@@ -157,39 +162,39 @@ All figures are for the analysis window (orders purchased 2017-01-01 to 2018-08-
 8. **The data thins out at its end.** Daily orders are 256 on 2018-08-20 and 243 on
    2018-08-21, then fall to 14 on 2018-08-29, 4 on 2018-08-30 and 1 on 2018-08-31.
    I do not know the reason and did not investigate it. August 2018 is therefore
-   not comparable with other months, and the cards and the trend stop at July 2018.
+   not comparable with other months, and the monthly figures stop at July 2018.
 
 ## 9. Layout sketch
 
 ```
 +--------------------------------------------------------------------------+
-| Olist marketplace: Sales & Operations      [simulated requirements banner]|
-+-----------+-----------+-----------+------------------+-------------------+
-| GMV  *    | Orders    | AOV       | Late deliveries  | Avg review score  |
-| 1.04M     | 6,233     | 166.82    | 3.4%             | 4.29              |
-| v prev mo | v prev mo | v prev mo | v prev mo        | v prev mo         |
-| v year ago| v year ago| v year ago| v year ago       | v year ago        |
-+-----------+-----------+-----------+------------------+-------------------+
-| Funnel: purchased > approved > carrier > delivered | Lost / still open   |
+| Headline sentence and "so what" line                                     |
++-------------------------------------------------+------------------------+
+| GMV | Orders | AOV: big number, 19 months,      | Late deliveries, %     |
+| click a month to change the figures             | big number             |
++------------------+------------------+-----------+------+-----------------+
+| Orders late      | Average review   | Orders           | AOV             |
++------------------+------------------+------------------+-----------------+
+| Late share and average review by month (two panels, one time axis)       |
++----------------------+-------------------------------+-------------------+
+| Tile map: late, %    | Top 15 sellers by late share  | 1,000 dots:       |
+| by customer state    | with the average marked       | what is delivered |
++----------------------+-------------------------------+-------------------+
+| Top 15 categories (table, tinted late % and review)                      |
 +--------------------------------------------------------------------------+
-| Weekly orders (line)                                                     |
-| Weekly GMV (line)                                                        |
-+-----------------------------------+--------------------------------------+
-| Top 15 categories (table)         | Customer states (table)              |
-+-----------------------------------+--------------------------------------+
-| Top 15 sellers (table, tinted late % and review)                        |
+| All 27 states (table, folded)                                            |
 +--------------------------------------------------------------------------+
 | Footer: data source, licence, analysis window, update date               |
 +--------------------------------------------------------------------------+
 ```
 
 Design rules: one question per block, human labels, colours by meaning (orange
-only for bad, the teal accent for good, an arrow and a sign as well as a colour), no pie charts,
+only for late or worse, blue for better, an arrow and a sign as well as a colour), no pie charts,
 light background, context for every number (previous month, year ago, average).
 
 ## 10. Acceptance check ("done")
 
-- Each card matches the SQL result (`sql/dashboard/01_kpi_cards.sql`) and a
+- The last month on the page matches the SQL result (`sql/dashboard/01_kpi_cards.sql`) and a
   hand-checked fixture test (`tests/test_sql_dashboard.py`).
 - Metric definitions in section 4 are the same as in the SQL files.
 - The footer shows source, licence credit and the window dates.

@@ -164,3 +164,13 @@ def test_monthly_series_matches_kpi_cards(dense_con):
     assert row.orders == cur.orders and row.gmv == cur.gmv
     assert row.late_share == pytest.approx(cur.late_share)
     assert row.avg_review == pytest.approx(cur.avg_review)
+
+
+def test_late_vs_ontime(dense_con):
+    df = run_sql(dense_con, "dashboard/08_late_vs_ontime").set_index("is_late")
+    monthly = run_sql(dense_con, "dashboard/07_monthly_series")
+    # the two groups are exactly the delivered orders of the monthly series
+    assert df.delivered_orders.sum() == monthly.delivered_orders.sum()
+    assert df.delivered_orders[1] == monthly.late_orders.sum()
+    # j01 (score 2) is late in June; every other June order is on time
+    assert df.avg_review[1] < df.avg_review[0]
