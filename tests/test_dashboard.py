@@ -153,6 +153,12 @@ def test_build_html_contains_required_parts(dense_con):
         assert f'id="{name}"' in markup, name
 
 
+def test_author_is_named_in_the_header(dense_con):
+    page = d.build_html(d.load_blocks(dense_con), generated=BUILT)
+    header = page.split('<header class="head">')[1].split("</header>")[0]
+    assert "by Anastasia Kalugina" in header
+
+
 def test_page_is_self_contained(dense_con):
     page = d.build_html(d.load_blocks(dense_con), generated=BUILT)
     assert not re.search(r"(?:src|href)=|url\((?!data:)|@import", page)

@@ -683,7 +683,8 @@ def build_html(blocks: dict[str, pd.DataFrame], generated: date | None = None) -
 <style>{_css()}</style></head>
 <body><main class="board">
 <header class="head">
-<div class="kick"><span>Olist marketplace, sales &amp; operations</span></div>
+<div class="kick"><span>Olist marketplace, sales &amp; operations</span>
+<span class="by">by Anastasia Kalugina</span></div>
 <h1>{s["headline"]}</h1>
 <p>{s["sowhat"]}</p>
 </header>
